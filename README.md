@@ -95,6 +95,8 @@ feat: Git 변경 기반 PR 초안 생성
 
 아래는 OpenAI의 `gpt-4o-mini`를 사용해 같은 스테이징 변경을 비교하는 실험 예시입니다. 실행 사이에 스테이징 내용을 유지합니다.
 
+**설정 간 결합도**는 각 설정이 함께 출력에 영향을 준다는 뜻입니다. `temperature`는 어떤 표현을 고를지에, `--max-tokens`는 어디까지 생성할 수 있는지에 영향을 줍니다. 예를 들어 낮은 온도와 충분한 토큰 상한을 함께 쓰면 표현의 변동을 줄이면서 PR의 세 섹션을 채울 공간을 확보할 수 있습니다. 온도가 낮아도 토큰 상한이 너무 작으면 본문이나 JSON이 잘릴 수 있고, 상한을 높여도 높은 온도의 표현 변동성은 그대로입니다. 여기에 프롬프트의 섹션·불릿 지시를 함께 적용하므로, 온도의 영향만 비교할 때는 모델, diff, 프롬프트, 토큰 상한을 동일하게 유지합니다.
+
 ```sh
 python main.py commit --model gpt-4o-mini --safe-mode --temperature 0.2 --max-tokens 600
 python main.py commit --model gpt-4o-mini --safe-mode --temperature 0.8 --max-tokens 600
