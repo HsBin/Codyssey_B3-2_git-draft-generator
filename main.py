@@ -11,6 +11,10 @@ from urllib import error, request
 
 
 SECTIONS = {"why": "Why", "what": "What", "how_to_test": "How to Test"}
+PROVIDERS = {
+    "openai": ("https://api.openai.com/v1/chat/completions", "gpt-4o-mini"),
+    "codyssey": ("https://copa.codyssey.kr/v1/chat/completions", "gpt-5.4-mini"),
+}
 SECRET = re.compile(
     r"(?i)\b(?:sk-[\w-]{12,}|gh[pousr]_[\w-]{12,}|github_pat_[\w-]{12,}"
     r"|AKIA[A-Z0-9]{16})\b|[\w.+-]+@[\w.-]+\.[a-z]{2,}"
@@ -28,13 +32,31 @@ def git(*args):
     return result.stdout
 
 
-def local_diff():
+def collect_changes(command, base):
     options = ("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames")
-    patches = [
-        git("diff", "--cached", *options, "--"),
-        git("diff", *options, "--"),
-    ]
-    return "\n".join(patch for patch in patches if patch)
+    if command == "commit":
+        status = git("status", "--porcelain=v1", "--untracked-files=no")
+        staged = "\n".join(
+            f"{line[0]} {line[3:]}"
+            for line in status.splitlines()
+            if line and line[0] != " "
+        )
+        return staged, git("diff", "--cached", *options, "--")
+
+    try:
+        ref = git("rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", base).strip()
+    except ValueError:
+        ref = ""
+    if not ref.startswith(("refs/heads/", "refs/remotes/")):
+        raise ValueError("기준 브랜치를 찾을 수 없습니다. --base에 로컬 또는 원격 추적 브랜치를 지정하세요.")
+    comparison = f"{ref}...HEAD"
+    try:
+        return (
+            git("diff", "--name-status", *options, comparison, "--"),
+            git("diff", *options, comparison, "--"),
+        )
+    except ValueError as exc:
+        raise ValueError("기준 브랜치와 HEAD를 비교할 수 없습니다. 두 브랜치에 공통 커밋이 있는지 확인하세요.") from exc
 
 
 def safe_input(value):
@@ -48,6 +70,7 @@ def safe_input(value):
 
 
 def generate(args, status, patch, key):
+    endpoint, default_model = PROVIDERS[args.provider]
     fields = (
         '{"summary": "변경 요약", "title": "커밋 제목 (50자 권장, 최대 72자)"}'
         if args.command == "commit"
@@ -66,17 +89,23 @@ def generate(args, status, patch, key):
     if args.safe_mode:
         context = {field: safe_input(value) for field, value in context.items()}
     payload = {
-        "model": args.model,
-        "temperature": args.temperature,
-        "max_completion_tokens": args.max_tokens,
-        "response_format": {"type": "json_object"},
+        "model": args.model or default_model,
         "messages": [
             {"role": "system", "content": instruction},
             {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
         ],
     }
+    if args.provider == "openai":
+        payload["response_format"] = {"type": "json_object"}
+        payload["max_completion_tokens"] = args.max_tokens or 600
+    elif args.max_tokens is not None:
+        payload["max_completion_tokens"] = args.max_tokens
+    if args.temperature is not None:
+        payload["temperature"] = args.temperature
+    elif args.provider == "openai":
+        payload["temperature"] = 0.2
     req = request.Request(
-        "https://api.openai.com/v1/chat/completions",
+        endpoint,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
         method="POST",
@@ -87,7 +116,11 @@ def generate(args, status, patch, key):
             choice = json.load(response)["choices"][0]
         if choice["finish_reason"] == "length":
             raise ValueError("응답이 잘렸습니다. --max-tokens 값을 높이세요.")
-        return json.loads(choice["message"]["content"])
+        content = choice["message"]["content"]
+        if isinstance(content, str):
+            content = re.sub(r"\A```(?:json)?\s*(.*?)\s*```\Z", r"\1", content.strip(),
+                             flags=re.DOTALL | re.IGNORECASE)
+        return json.loads(content)
     except error.HTTPError as exc:
         reasons = {
             400: "요청 파라미터 또는 모델 설정 오류",
@@ -97,7 +130,17 @@ def generate(args, status, patch, key):
             429: "요청 한도 또는 사용량 한도 초과",
         }
         reason = reasons.get(exc.code, exc.reason)
-        raise ValueError(f"AI API 오류 (HTTP {exc.code}) — {reason}") from None
+        details = []
+        try:
+            info = json.loads(exc.read(8192)).get("error", {})
+            for field in ("code", "param"):
+                value = info.get(field)
+                if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.\[\]]{1,64}", value):
+                    details.append(f"{field}={value}")
+        except (AttributeError, OSError, ValueError):
+            pass
+        suffix = f" ({', '.join(details)})" if details else ""
+        raise ValueError(f"AI API 오류 (HTTP {exc.code}) — {reason}{suffix}") from None
     except (error.URLError, TimeoutError) as exc:
         raise ValueError(f"AI API 연결 실패 — {exc}") from None
     except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
@@ -142,27 +185,36 @@ def render(command, draft):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("commit", "pr"))
-    parser.add_argument("--model", default="gpt-4o-mini")
-    parser.add_argument("--temperature", type=float, default=0.2)
-    parser.add_argument("--max-tokens", type=int, default=600)
+    parser.add_argument("--base", help="PR 비교 기준 브랜치 (기본값: main)")
+    parser.add_argument("--provider", choices=PROVIDERS, default="openai",
+                        help="API 제공자 (기본값: openai)")
+    parser.add_argument("--model", help="모델 ID (기본값은 제공자에 따라 선택)")
+    parser.add_argument("--temperature", type=float, help="생성 온도 (모델이 지원할 때 지정)")
+    parser.add_argument("--max-tokens", type=int, help="출력 토큰 상한 (OpenAI 기본값: 600)")
     parser.add_argument("--context", default="", help="변경 이유, 요구사항, 테스트 맥락")
     parser.add_argument("--safe-mode", action="store_true", help="민감정보 패턴 마스킹 및 입력 제한")
     args = parser.parse_args()
-    if not 0 <= args.temperature <= 2 or args.max_tokens < 1:
+    if (args.temperature is not None and not 0 <= args.temperature <= 2) or (
+        args.max_tokens is not None and args.max_tokens < 1
+    ):
         parser.error("--temperature는 0~2, --max-tokens는 양의 정수여야 합니다.")
+    if args.command == "commit" and args.base is not None:
+        parser.error("--base는 pr 명령에서만 사용합니다.")
     try:
         root = git("rev-parse", "--show-toplevel").strip()
         if Path(root).resolve() != Path.cwd().resolve():
             raise ValueError("Git 프로젝트 루트에서 실행하세요.")
-        status = git("status", "--porcelain=v1", "--untracked-files=all")
-        if not status.strip():
-            print("[INFO] 변경 사항이 없습니다.")
+        status, patch = collect_changes(args.command, args.base or "main")
+        if not patch:
+            if args.command == "commit":
+                print("[INFO] 스테이징된 변경 사항이 없습니다. git add <파일>로 추가하세요.")
+            else:
+                print("[INFO] 기준 브랜치와 비교할 변경 사항이 없습니다.")
             return 0
         key = os.environ.get("AI_API_KEY", "").strip()
         if not key:
             raise ValueError("AI_API_KEY 환경변수가 설정되지 않았습니다.")
-        patch = local_diff()
-        print(f"[INFO] Git status {len(status.splitlines())}개 항목, diff {len(patch.splitlines())}줄",
+        print(f"[INFO] 변경 파일 {len(status.splitlines())}개, diff {len(patch.splitlines())}줄",
               file=sys.stderr)
         print(render(args.command, generate(args, status, patch, key)))
     except FileNotFoundError:
